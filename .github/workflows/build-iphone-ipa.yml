@@ -1,0 +1,292 @@
+name: Build CodexPad iPhone IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      codex_revision:
+        description: Optional openai/codex commit override
+        required: false
+        type: string
+      rust_toolchain:
+        description: Optional Rust toolchain override
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  app-server:
+    name: Build Codex app-server (i686-musl)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      codex_revision: ${{ steps.resolve.outputs.codex_revision }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/artifacts/cargo-target
+      CARGO_HOME: ${{ github.workspace }}/.codex-local/cargo
+      RUSTUP_HOME: ${{ github.workspace }}/.codex-local/rustup
+
+    steps:
+      - name: Check out CodexPad
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - id: resolve
+        name: Resolve pinned upstreams
+        shell: bash
+        env:
+          INPUT_CODEX_REVISION: ${{ inputs.codex_revision }}
+          INPUT_RUST_TOOLCHAIN: ${{ inputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          revision="${INPUT_CODEX_REVISION:-$(jq -r '.codex.revision' Dependencies/upstreams.json)}"
+          toolchain="${INPUT_RUST_TOOLCHAIN:-$(jq -r '.codex.rustToolchain' Dependencies/upstreams.json)}"
+          target="$(jq -r '.codex.target' Dependencies/upstreams.json)"
+          zig="$(jq -r '.tooling.zig' Dependencies/upstreams.json)"
+          zigbuild="$(jq -r '.tooling.cargoZigbuild' Dependencies/upstreams.json)"
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$toolchain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$target" == "i686-unknown-linux-musl" ]]
+          [[ "$zigbuild" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "CODEX_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "RUST_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "CODEX_TARGET=$target" >> "$GITHUB_ENV"
+          echo "ZIG_VERSION=$zig" >> "$GITHUB_ENV"
+          echo "CARGO_ZIGBUILD_VERSION=$zigbuild" >> "$GITHUB_ENV"
+          echo "codex_revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch pinned Codex source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p upstream/codex
+          git -C upstream/codex init
+          git -C upstream/codex remote add origin https://github.com/openai/codex.git
+          git -C upstream/codex fetch --depth=1 origin "$CODEX_REVISION"
+          git -C upstream/codex checkout --detach FETCH_HEAD
+          test "$(git -C upstream/codex rev-parse HEAD)" = "$CODEX_REVISION"
+
+      - name: Cache compatible guest compilation inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/cargo-target
+            .codex-local/cargo/registry
+            .codex-local/cargo/git
+          key: ${{ runner.os }}-codex-i686-${{ env.RUST_TOOLCHAIN }}-${{ env.ZIG_VERSION }}-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ hashFiles('patches/**', 'scripts/build-codex-i686.sh') }}-${{ env.CODEX_REVISION }}
+          restore-keys: |
+            ${{ runner.os }}-codex-i686-${{ env.RUST_TOOLCHAIN }}-${{ env.ZIG_VERSION }}-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ hashFiles('patches/**', 'scripts/build-codex-i686.sh') }}-
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" \
+                --target "$CODEX_TARGET" --component rust-src
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install cargo-zigbuild
+        shell: bash
+        run: cargo install cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION" --locked
+
+      - name: Install early guest-probe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-dev meson ninja-build
+
+      - name: Cross-compile app-server
+        working-directory: upstream/codex/codex-rs
+        shell: bash
+        run: $GITHUB_WORKSPACE/scripts/build-codex-i686.sh
+
+      - name: Stage app-server bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$CARGO_TARGET_DIR/$CODEX_TARGET/release/codex-app-server"
+          file "$binary" | tee artifacts/codex-app-server.file.txt
+          test "$(od -An -tu1 -j4 -N1 "$binary" | tr -d ' ')" = "1"
+          sha256sum "$binary" | tee artifacts/codex-app-server.sha256
+          bundle=artifacts/app-server-bundle
+          mkdir -p "$bundle"
+          install -m 0755 "$binary" "$bundle/codex-app-server"
+          cp artifacts/codex-app-server.sha256 artifacts/codex-app-server.file.txt "$bundle/"
+
+      - name: Upload cross-compiled app-server
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codex-app-server-i686-musl
+          path: artifacts/app-server-bundle/
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
+
+  runtime:
+    name: Package Alpine iSH runtime
+    needs: app-server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CODEX_REVISION: ${{ needs.app-server.outputs.codex_revision }}
+
+    steps:
+      - name: Check out CodexPad
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned Codex source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p upstream/codex
+          git -C upstream/codex init
+          git -C upstream/codex remote add origin https://github.com/openai/codex.git
+          git -C upstream/codex fetch --depth=1 origin "$CODEX_REVISION"
+          git -C upstream/codex checkout --detach FETCH_HEAD
+          test "$(git -C upstream/codex rev-parse HEAD)" = "$CODEX_REVISION"
+          test -f upstream/codex/LICENSE
+
+      - name: Download cross-compiled app-server
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: codex-app-server-i686-musl
+          path: artifacts/app-server
+
+      - name: Verify app-server handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$GITHUB_WORKSPACE/artifacts/app-server/codex-app-server"
+          chmod 0755 "$binary"
+          expected="$(cut -d ' ' -f1 artifacts/app-server/codex-app-server.sha256)"
+          printf '%s  %s\n' "$expected" "$binary" | sha256sum --check --strict -
+          file "$binary"
+
+      - name: Package pinned Alpine runtime
+        shell: bash
+        env:
+          CODEX_BINARY: ${{ github.workspace }}/artifacts/app-server/codex-app-server
+          CODEX_SOURCE_DIR: ${{ github.workspace }}/upstream/codex
+          OUTPUT_ROOTFS: ${{ github.workspace }}/artifacts/runtime/codexpad-rootfs.tar.gz
+        run: $GITHUB_WORKSPACE/scripts/package-runtime-rootfs.sh
+
+      - name: Inspect runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -tzf artifacts/runtime/codexpad-rootfs.tar.gz \
+            | grep -E '^\./(etc/init\.d/codexpad|etc/runlevels/default/codexpad|usr/local/libexec/codexpad/codex-app-server|usr/bin/git|usr/bin/rg)$'
+          tar -xOf artifacts/runtime/codexpad-rootfs.tar.gz \
+            ./usr/local/share/codexpad/runtime.json | jq -e \
+            --arg revision "$CODEX_REVISION" '.codexRevision == $revision'
+
+      - name: Upload iSH runtime
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codexpad-runtime-i686
+          path: artifacts/runtime/
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
+
+  build-ipa:
+    name: Build unsigned CodexPad iPhone+iPad IPA
+    needs: runtime
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out CodexPad
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Enable iPhone and iPad device family
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '' 's/^TARGETED_DEVICE_FAMILY = .*/TARGETED_DEVICE_FAMILY = 1,2 \/\/ iPhone, iPad/' app/iOS.xcconfig
+          grep TARGETED_DEVICE_FAMILY app/iOS.xcconfig
+
+      - name: Download packaged runtime
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: codexpad-runtime-i686
+          path: artifacts/runtime
+
+      - name: Install iSH build dependencies
+        shell: bash
+        run: brew install llvm lld ninja libarchive meson
+
+      - name: Build unsigned iOS/iPadOS app and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project iSH.xcodeproj \
+            -scheme iSH \
+            -configuration Release \
+            -arch arm64 \
+            -sdk iphoneos \
+            -derivedDataPath "$GITHUB_WORKSPACE/artifacts/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            TARGETED_DEVICE_FAMILY="1,2" \
+            CODEXPAD_ROOTFS_PATH="$GITHUB_WORKSPACE/artifacts/runtime/codexpad-rootfs.tar.gz"
+          app_path="$(find artifacts/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$app_path"
+          test -f "$app_path/root.tar.gz"
+          cmp "$app_path/root.tar.gz" artifacts/runtime/codexpad-rootfs.tar.gz
+          cp THIRD_PARTY_NOTICES.md "$app_path/THIRD_PARTY_NOTICES.md"
+          tar -xOf "$app_path/root.tar.gz" ./usr/local/share/codexpad/runtime.json \
+            > artifacts/runtime-manifest.json
+          jq -n --arg appRevision "$GITHUB_SHA" \
+            --arg runtimeRun "$GITHUB_RUN_ID" \
+            --arg runtimeSHA256 "$(shasum -a 256 "$app_path/root.tar.gz" | cut -d ' ' -f1)" \
+            --slurpfile upstreams Dependencies/upstreams.json \
+            --slurpfile runtime artifacts/runtime-manifest.json \
+            '{schemaVersion: 1, appRevision: $appRevision, runtimeArtifactRun: $runtimeRun,
+              runtimeSHA256: $runtimeSHA256, declaredUpstreams: $upstreams[0],
+              runtime: $runtime[0]}' \
+            > "$app_path/CodexPadBuild.json"
+
+          echo "=== Verify UIDeviceFamily in Info.plist ==="
+          plutil -p "$app_path/Info.plist" | grep -A 5 UIDeviceFamily || true
+
+          stage="$GITHUB_WORKSPACE/artifacts/ipa-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage/Payload"
+          ditto "$app_path" "$stage/Payload/$(basename "$app_path")"
+          (cd "$stage" && zip -qry "$GITHUB_WORKSPACE/artifacts/CodexPad-iPhone-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/artifacts/CodexPad-iPhone-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CodexPad-iPhone-unsigned-IPA
+          path: artifacts/CodexPad-iPhone-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Publish GitHub Release with IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="iphone-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$tag" \
+            artifacts/CodexPad-iPhone-unsigned.ipa \
+            --title "CodexPad iPhone+iPad Unsigned Build #${GITHUB_RUN_NUMBER}" \
+            --notes "Unsigned IPA built from commit ${GITHUB_SHA} with TARGETED_DEVICE_FAMILY=1,2 (iPhone + iPad) and embedded iSH/Alpine + codex-app-server runtime. Sign with SideStore / AltStore / Sideloadly / TrollStore."
