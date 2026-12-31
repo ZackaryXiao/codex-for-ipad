@@ -3,6 +3,10 @@ name: Build CodexPad iPhone IPA
 on:
   workflow_dispatch:
     inputs:
+      runtime_run_id:
+        description: Optional previous run ID to reuse codexpad-runtime-i686 artifact
+        required: false
+        type: string
       codex_revision:
         description: Optional openai/codex commit override
         required: false
@@ -18,6 +22,7 @@ permissions:
 
 jobs:
   app-server:
+    if: inputs.runtime_run_id == ''
     name: Build Codex app-server (i686-musl)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -131,6 +136,7 @@ jobs:
           retention-days: 14
 
   runtime:
+    if: inputs.runtime_run_id == ''
     name: Package Alpine iSH runtime
     needs: app-server
     runs-on: ubuntu-24.04
@@ -201,8 +207,9 @@ jobs:
 
   build-ipa:
     name: Build unsigned CodexPad iPhone+iPad IPA
-    needs: runtime
-    runs-on: macos-26
+    needs: [runtime]
+    if: always() && !cancelled() && (needs.runtime.result == 'success' || inputs.runtime_run_id != '')
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
@@ -224,6 +231,8 @@ jobs:
         with:
           name: codexpad-runtime-i686
           path: artifacts/runtime
+          run-id: ${{ inputs.runtime_run_id || github.run_id }}
+          github-token: ${{ github.token }}
 
       - name: Install iSH build dependencies
         shell: bash
@@ -251,7 +260,7 @@ jobs:
           tar -xOf "$app_path/root.tar.gz" ./usr/local/share/codexpad/runtime.json \
             > artifacts/runtime-manifest.json
           jq -n --arg appRevision "$GITHUB_SHA" \
-            --arg runtimeRun "$GITHUB_RUN_ID" \
+            --arg runtimeRun "${{ inputs.runtime_run_id || github.run_id }}" \
             --arg runtimeSHA256 "$(shasum -a 256 "$app_path/root.tar.gz" | cut -d ' ' -f1)" \
             --slurpfile upstreams Dependencies/upstreams.json \
             --slurpfile runtime artifacts/runtime-manifest.json \
