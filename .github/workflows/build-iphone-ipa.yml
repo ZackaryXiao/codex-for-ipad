@@ -209,7 +209,7 @@ jobs:
     name: Build unsigned CodexPad iPhone+iPad IPA
     needs: [runtime]
     if: always() && !cancelled() && (needs.runtime.result == 'success' || inputs.runtime_run_id != '')
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
 
     steps:
@@ -218,6 +218,18 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
+
+      - name: Select Xcode 16.3+
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          if [ -d "/Applications/Xcode_16.4.app/Contents/Developer" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+          elif [ -d "/Applications/Xcode_16.3.app/Contents/Developer" ]; then
+            sudo xcode-select -s /Applications/Xcode_16.3.app/Contents/Developer
+          fi
+          xcodebuild -version
 
       - name: Enable iPhone and iPad device family
         shell: bash
